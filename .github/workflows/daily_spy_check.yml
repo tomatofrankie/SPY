@@ -1,12 +1,17 @@
 name: Daily SPY Strategy Signal Check
 
-on:
-  # Runs Mon–Fri at 23:37 UTC (Tue–Sat at 07:37 AM HKT), right after U.S. market close
-  schedule:
-    - cron: '27 21 * * 1-5'
+# on:
+#   # Runs Mon–Fri at 23:37 UTC (Tue–Sat at 07:37 AM HKT), right after U.S. market close
+#   schedule:
+#     - cron: '27 21 * * 1-5'
 
-  # Enables one-click manual runs from the GitHub Actions UI
+#   # Enables one-click manual runs from the GitHub Actions UI
+#   workflow_dispatch:
+on:
+  schedule:
+    - cron: '20 17 * * 6'
   workflow_dispatch:
+
 
 permissions:
   contents: write  # Allows GitHub Actions to commit updated CSV/log/output files back to the repo
