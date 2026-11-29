@@ -1,205 +1,226 @@
-# Post-Close Daily Action Check (Unified Dual-Regime + CVERI)
+# Post-Close Daily Action Check (daily_check.py)
 
-#!/usr/bin/env python3"""
-# Post-close daily action check (16:05 ET) for the Unified Dual-Regime
-# (Asymmetric 200D/50D Vol-Targeted Trend + 5-Factor CVERI Capitulation Rebound
-# + 15-Day Post-CVERI Bridge) strategy.
-
-# Run this after the market close (typically around 16:05 ET) to decide what
-# position action to take and send Telegram notifications via tg.send_to_channel."""
 from __future__ import annotations
 import argparse
 import asyncio
-import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MAIN_DIR = Path(__file__).resolve().parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import tg
+import time
+from typing import Any
 import numpy as np
 import pandas as pd
 import yfinance as yf
-TRADING_DAYS = 252
+import tg
 
-@dataclass(frozen=True)
+
+@dataclass
 class DailyCheckConfig:
     ticker: str = "SPY"
     vix_ticker: str = "^VIX"
-    start: str = "2004-01-01"
-    # 1. Asymmetric 200D/50D Trend + Inverse-Volatility Core
-    bear_sma_window: int = 200
-    bull_sma_window: int = 50
-    sma_buffer_pct: float = 0.005
+    lookback_start: str = "2004-01-01"
+    # 1. Asymmetric Trend + Continuous Inverse-Volatility Core (Matches Pine Script / wrun-ts)
+    bear_exit_sma_window: int = 200
+    bull_reentry_sma_window: int = 50
+    sma_buffer_pct: float = 0.005          # 0.5% hysteresis buffer around 200D/50D SMAs
     vol_window: int = 20
     target_vol: float = 0.24
     max_leverage: float = 1.25
-    rebalance_deadband: float = 0.05
-    # 2. 5-Factor CVERI & Systemic Crash Circuit-Breaker
+    rebalance_deadband: float = 0.05       # 5.0% weight deadband to prevent daily micro-churn
+    # 2. 5-Factor CVERI Capitulation & Volatility Exhaustion Engine
     z_window: int = 20
     rsi_window: int = 3
-    vol_ma_window: int = 20
+    rel_vol_window: int = 20
     vix_ma_window: int = 10
-    cveri_threshold: float = 70.0
+    cveri_entry_threshold: float = 70.0
     min_down_streak: int = 4
-    max_vix_ceiling: float = 45.0
-    # 3. Tactical Hold, Post-CVERI Bridge & ATR Stop-Loss
+    max_vix_circuit_breaker: float = 45.0  # Systemic crash ceiling (suspends CVERI & Bridge)
+    # 3. Tactical Hold, Post-CVERI Bridge & Catastrophe Stop-Loss
     max_rebound_hold_days: int = 5
-    bridge_duration_days: int = 15
-    bridge_weight: float = 0.85
+    post_cveri_bridge_days: int = 15
+    post_cveri_bridge_weight: float = 0.85
     bull_cveri_floor_weight: float = 1.25
     bear_cveri_rebound_weight: float = 0.98
     atr_window: int = 14
-    atr_stop_mult: float = 2.5
-    mean_reversion_z: float = 0.0
-    limit_buffer_pct: float = 0.0005
-    # 4. Portfolio & File Paths
-    current_weight: float = 0.0
-    portfolio_value: float = 10_000.0
-    entry_price: float = 0.0
-    outdir: Path = MAIN_DIR / "outputs"
-    logdir: Path = MAIN_DIR / "log"
-    position_file: Path | None = MAIN_DIR / "positions.csv"
+    bear_atr_stop_mult: float = 2.5
+    profit_target_z: float = 0.0
+    # 4. Execution & Persistence
+    limit_buffer_pct: float = 0.0005       # 0.05% (5 bps) extended-hours limit buffer at 16:05 ET
+    default_portfolio_value: float = 10000.0
+    position_csv: str = "positions.csv"
+    output_dir: str = "outputs"
 
-def monthly_log_path(logdir: Path) -> Path:
-    logdir.mkdir(parents=True, exist_ok=True)
-    month = datetime.now().strftime("%Y-%m")
-    return logdir / f"daily_check_{month}.log"
-
-def write_log(message: str, logdir: Path) -> None:
-    path = monthly_log_path(logdir)
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(f"[{timestamp}] {message}\n")
-
-def _extract_ohlcv(data: pd.DataFrame, label: str) -> pd.DataFrame:
-    if data.empty:
-        raise RuntimeError(f"No price data downloaded for {label}.")
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = data.columns.get_level_values(0)
-    needed = ["Open", "High", "Low", "Close", "Volume"]
-    missing = [col for col in needed if col not in data.columns]
-    if missing:
-        raise RuntimeError(f"Downloaded data for {label} is missing columns: {missing}")
-    return data.loc[:, needed].dropna()
-
-def download_prices_and_vix(config: DailyCheckConfig) -> pd.DataFrame:
-    eq_raw = yf.download(
-        config.ticker,
-        start=config.start,
-        auto_adjust=True,
-        progress=False,
-        threads=False,
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Post-close daily action check for Unified Dual-Regime Trend + CVERI Strategy."
     )
-    prices = _extract_ohlcv(eq_raw, config.ticker)
-    prices.index = pd.to_datetime(prices.index).tz_localize(None)
-
-    vix_raw = yf.download(
-        config.vix_ticker,
-        start=config.start,
-        auto_adjust=False,
-        progress=False,
-        threads=False,
+    parser.add_argument("--ticker", type=str, default="SPY", help="Ticker symbol (default: SPY)")
+    parser.add_argument("--vix-ticker", type=str, default="^VIX", help="Volatility index ticker (default: ^VIX)")
+    parser.add_argument("--bear-sma-window", type=int, default=200, help="Bear exit SMA window (default: 200)")
+    parser.add_argument("--bull-sma-window", type=int, default=50, help="Fast bull re-entry SMA window (default: 50)")
+    parser.add_argument("--vol-window", type=int, default=20, help="Volatility window in days (default: 20)")
+    parser.add_argument("--target-vol", type=float, default=0.24, help="Target annualized volatility (default: 0.24)")
+    parser.add_argument("--max-leverage", type=float, default=1.25, help="Max leverage cap (default: 1.25)")
+    parser.add_argument("--cveri-threshold", type=float, default=70.0, help="CVERI entry threshold (default: 70.0)")
+    parser.add_argument(
+        "--current-weight",
+        type=float,
+        default=None,
+        help="Optional override for current weight in [0, max_leverage]. If omitted, read from positions.csv",
     )
-    if vix_raw.empty:
-        raise RuntimeError(f"No volatility data downloaded for {config.vix_ticker}.")
-    if isinstance(vix_raw.columns, pd.MultiIndex):
-        vix_raw.columns = vix_raw.columns.get_level_values(0)
+    parser.add_argument(
+        "--portfolio-value",
+        type=float,
+        default=None,
+        help="Optional override for portfolio value in USD. If omitted, read from positions.csv",
+    )
+    parser.add_argument(
+        "--position-csv",
+        type=str,
+        default="positions.csv",
+        help="CSV path storing current weight and portfolio value (default: positions.csv)",
+    )
+    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for output files")
+    parser.add_argument("--log-dir", type=str, default="log", help="Directory for monthly run logs (default: log)")
+    return parser.parse_args()
 
-    vix_close = vix_raw["Close"].rename("VIX")
-    vix_close.index = pd.to_datetime(vix_close.index).tz_localize(None)
+def _extract_ohlcv(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        if ticker in df.columns.get_level_values(0):
+            df = df[ticker].copy()
+        elif ticker in df.columns.get_level_values(-1):
+            df = df.xs(ticker, axis=1, level=-1).copy()
+        else:
+            df.columns = df.columns.get_level_values(0)
+    keep = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+    df = df[keep].dropna(subset=["Close"])
+    df.index = pd.to_datetime(df.index).tz_localize(None)
+    return df[~df.index.duplicated(keep="last")].sort_index()
 
-    merged = prices.join(vix_close, how="left")
+def fetch_market_data(ticker: str, vix_ticker: str, start: str) -> pd.DataFrame:
+    eq_df = pd.DataFrame()
+    vix_df = pd.DataFrame()
+
+    for attempt in range(1, 4):
+        try:
+            raw_eq = yf.download(
+                ticker,
+                start=start,
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+            )
+            eq_df = _extract_ohlcv(raw_eq, ticker)
+
+            raw_vix = yf.download(
+                vix_ticker,
+                start=start,
+                interval="1d",
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+            )
+            vix_df = _extract_ohlcv(raw_vix, vix_ticker)
+
+            if not eq_df.empty and not vix_df.empty:
+                break
+        except Exception:
+            if attempt == 3:
+                raise
+        time.sleep(attempt)
+
+    if eq_df.empty:
+        raise ValueError(f"No historical price data downloaded for {ticker}")
+    if vix_df.empty:
+        raise ValueError(f"No historical volatility data downloaded for {vix_ticker}")
+
+    merged = eq_df.join(vix_df[["Close"]].rename(columns={"Close": "VIX"}), how="left")
     merged["VIX"] = merged["VIX"].ffill().fillna(18.0)
     return merged
 
-def _compute_rsi(series: pd.Series, period: int) -> pd.Series:
-    delta = series.diff()
+def compute_wilder_rsi(close: pd.Series, period: int = 3) -> pd.Series:
+    delta = close.diff()
     gain = delta.clip(lower=0.0)
     loss = (-delta).clip(lower=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
 
-def _compute_atr(df: pd.DataFrame, period: int) -> pd.Series:
-    prev_close = df["Close"].shift(1)
+def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.DataFrame:
+    df = market_df.copy()
+    close = df["Close"].astype(float)
+    high = df["High"].astype(float) if "High" in df.columns else close
+    low = df["Low"].astype(float) if "Low" in df.columns else close
+    vol = df["Volume"].astype(float) if "Volume" in df.columns else pd.Series(0.0, index=df.index)
+    vix = df["VIX"].astype(float)
+
+    # 1. Trend & Inverse-Volatility Core
+    df["SMA_200"] = close.rolling(window=config.bear_exit_sma_window, min_periods=config.bear_exit_sma_window).mean()
+    df["SMA_50"] = close.rolling(window=config.bull_reentry_sma_window, min_periods=config.bull_reentry_sma_window).mean()
+    df["DailyReturn"] = close.pct_change()
+    df["RealizedVol"] = df["DailyReturn"].rolling(window=config.vol_window, min_periods=config.vol_window).std() * np.sqrt(252.0)
+
+    raw_vol_weight = (config.target_vol / df["RealizedVol"]).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    df["VolTargetWeight"] = raw_vol_weight.clip(lower=0.0, upper=config.max_leverage)
+
+    # 2. 5-Factor CVERI Capitulation & Volatility Exhaustion Score (0-100)
+    is_down = close < close.shift(1)
+    streak_groups = (~is_down).cumsum()
+    df["DownStreak"] = is_down.groupby(streak_groups).cumsum().astype(int)
+    comp_streak = ((df["DownStreak"] / 7.0) * 25.0).clip(0.0, 25.0)
+
+    roll_mean = close.rolling(config.z_window, min_periods=config.z_window).mean()
+    roll_std = close.rolling(config.z_window, min_periods=config.z_window).std()
+    df["ZScore"] = ((close - roll_mean) / roll_std.replace(0.0, np.nan)).fillna(0.0)
+    comp_z = ((-df["ZScore"] / 2.5) * 25.0).clip(0.0, 25.0)
+
+    df["RSI3"] = compute_wilder_rsi(close, period=config.rsi_window)
+    comp_rsi = (((40.0 - df["RSI3"]) / 30.0) * 20.0).clip(0.0, 20.0)
+
+    vol_clean = vol.replace(0.0, np.nan)
+    vol_avg = vol_clean.rolling(config.rel_vol_window, min_periods=5).mean()
+    rel_vol = (vol_clean / vol_avg).fillna(1.0)
+    down_rel_vol = np.where(is_down, rel_vol, 1.0)
+    comp_vol = (((down_rel_vol - 1.0) / 0.6) * 15.0).clip(0.0, 15.0)
+
+    vix_ma = vix.rolling(config.vix_ma_window, min_periods=3).mean()
+    vix_ratio = (vix / vix_ma.replace(0.0, np.nan)).fillna(1.0)
+    vix_lvl_pts = (((vix - 20.0) / 15.0) * 7.5).clip(0.0, 7.5)
+    vix_spk_pts = (((vix_ratio - 1.05) / 0.35) * 7.5).clip(0.0, 7.5)
+    comp_vix = vix_lvl_pts + vix_spk_pts
+
+    df["CVERIScore"] = (comp_streak + comp_z + comp_rsi + comp_vol + comp_vix).fillna(0.0)
+    df["CVERISignal"] = (
+        (df["CVERIScore"] >= config.cveri_entry_threshold)
+        & (df["DownStreak"] >= config.min_down_streak)
+        & (vix <= config.max_vix_circuit_breaker)
+    ).astype(int)
+
+    # ATR(14) for Bear Catastrophe Stop-Loss & Bridge Trailing Stop
+    prev_close = close.shift(1)
     tr = pd.concat(
         [
-            df["High"] - df["Low"],
-            (df["High"] - prev_close).abs(),
-            (df["Low"] - prev_close).abs(),
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
-    return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().bfill()
+    df["ATR14"] = tr.ewm(alpha=1.0 / config.atr_window, min_periods=config.atr_window, adjust=False).mean()
 
-def compute_signal(config: DailyCheckConfig, prices: pd.DataFrame) -> pd.DataFrame:
-    df = prices.copy()
-    close = df["Close"]
-    daily_ret = close.pct_change().fillna(0.0)
-
-    # 1. Trend SMAs & 20D Annualized Realized Volatility
-    sma200 = close.rolling(config.bear_sma_window).mean()
-    sma50 = close.rolling(config.bull_sma_window).mean()
-    realized_vol = daily_ret.rolling(config.vol_window).std(ddof=1) * np.sqrt(TRADING_DAYS)
-
-    raw_vol_wt = (config.target_vol / realized_vol.replace(0.0, np.nan)).fillna(0.0)
-    vol_target_wt = raw_vol_wt.clip(lower=0.0, upper=config.max_leverage)
-
-    # 2. 5-Factor CVERI Components (0 - 100)
-    is_down = (close < close.shift(1)).to_numpy()
-    streak_arr = np.zeros(len(df), dtype=int)
-    for i in range(1, len(df)):
-        streak_arr[i] = streak_arr[i - 1] + 1 if is_down[i] else 0
-    comp_streak = np.clip((streak_arr / 7.0) * 25.0, 0.0, 25.0)
-
-    z_mean = close.rolling(config.z_window).mean()
-    z_std = close.rolling(config.z_window).std(ddof=1).replace(0.0, np.nan)
-    z_score = ((close - z_mean) / z_std).fillna(0.0)
-    comp_z = np.clip((-z_score / 2.5) * 25.0, 0.0, 25.0)
-
-    rsi3 = _compute_rsi(close, config.rsi_window)
-    comp_rsi = np.clip(((40.0 - rsi3) / 30.0) * 20.0, 0.0, 20.0)
-
-    vol_clean = df["Volume"].where(df["Volume"] > 0, np.nan)
-    vol_avg = vol_clean.rolling(config.vol_ma_window, min_periods=5).mean()
-    rel_vol = (vol_clean / vol_avg).fillna(1.0)
-    down_rel_vol = np.where(is_down, rel_vol, 1.0)
-    comp_vol = np.clip(((down_rel_vol - 1.0) / 0.6) * 15.0, 0.0, 15.0)
-
-    vix = df["VIX"]
-    vix_ma = vix.rolling(config.vix_ma_window, min_periods=3).mean().bfill()
-    vix_ratio = (vix / vix_ma.replace(0.0, np.nan)).fillna(1.0)
-    vix_lvl_pts = np.clip(((vix - 20.0) / 15.0) * 7.5, 0.0, 7.5)
-    vix_spk_pts = np.clip(((vix_ratio - 1.05) / 0.35) * 7.5, 0.0, 7.5)
-    comp_vix = vix_lvl_pts + vix_spk_pts
-
-    cveri_score = comp_streak + comp_z + comp_rsi + comp_vol + comp_vix
-    cveri_signal = (
-        (cveri_score >= config.cveri_threshold)
-        & (streak_arr >= config.min_down_streak)
-        & (vix <= config.max_vix_ceiling)
-    )
-
-    atr14 = _compute_atr(df, config.atr_window)
-
-    # 3. Deterministic State Machine Reconstruction (Matches Pine Script 1-to-1)
+    # 3. Causal State Machine (Identical to Pine Script & wrun-ts)
     n = len(df)
-    close_arr = close.to_numpy()
-    low_arr = df["Low"].to_numpy()
-    sma200_arr = sma200.to_numpy()
-    sma50_arr = sma50.to_numpy()
-    vol_wt_arr = vol_target_wt.to_numpy()
-    z_arr = z_score.to_numpy()
-    vix_arr = vix.to_numpy()
-    atr_arr = atr14.to_numpy()
-    sig_arr = cveri_signal.to_numpy()
+    bull_regime_arr = np.zeros(n, dtype=bool)
+    active_regime_arr = np.empty(n, dtype=object)
+    target_weight_arr = np.zeros(n, dtype=float)
+    stop_price_arr = np.full(n, np.nan, dtype=float)
+    reason_arr = np.empty(n, dtype=object)
 
     bull_regime = True
     tac_active = False
@@ -210,29 +231,32 @@ def compute_signal(config: DailyCheckConfig, prices: pd.DataFrame) -> pd.DataFra
     active_regime = "OFF-TREND CASH"
     target_weight = 0.0
 
-    out_regime = [""] * n
-    out_weight = np.zeros(n, dtype=float)
-    out_stop = np.full(n, np.nan, dtype=float)
-    out_reason = [""] * n
+    close_vals = close.to_numpy()
+    low_vals = low.to_numpy()
+    sma200_vals = df["SMA_200"].to_numpy()
+    sma50_vals = df["SMA_50"].to_numpy()
+    vol_wt_vals = df["VolTargetWeight"].to_numpy()
+    z_vals = df["ZScore"].to_numpy()
+    vix_vals = vix.to_numpy()
+    cveri_vals = df["CVERIScore"].to_numpy()
+    cveri_sig_vals = df["CVERISignal"].to_numpy()
+    streak_vals = df["DownStreak"].to_numpy()
+    atr_vals = df["ATR14"].to_numpy()
+    rvol_vals = df["RealizedVol"].to_numpy()
 
     for i in range(n):
-        c = close_arr[i]
-        lo = low_arr[i]
-        s200 = sma200_arr[i]
-        s50 = sma50_arr[i]
-        v_wt = vol_wt_arr[i]
-        z = z_arr[i]
-        vx = vix_arr[i]
-        atr = atr_arr[i]
-
-        # Update Asymmetric 200D/50D Trend Gate
-        if not np.isnan(s200) and not np.isnan(s50):
-            if bull_regime:
-                if c < s200 * (1.0 - config.sma_buffer_pct):
-                    bull_regime = False
-            else:
-                if c > s50 * (1.0 + config.sma_buffer_pct):
-                    bull_regime = True
+        c = close_vals[i]
+        lo = low_vals[i]
+        s200 = sma200_vals[i]
+        s50 = sma50_vals[i]
+        v_wt = vol_wt_vals[i]
+        z = z_vals[i]
+        vx = vix_vals[i]
+        c_score = cveri_vals[i]
+        c_sig = cveri_sig_vals[i]
+        stk = streak_vals[i]
+        atr_v = atr_vals[i]
+        rv_v = rvol_vals[i]
 
         prev_regime = active_regime
         prev_weight = target_weight
@@ -240,36 +264,45 @@ def compute_signal(config: DailyCheckConfig, prices: pd.DataFrame) -> pd.DataFra
         new_rebound = False
         exit_note = ""
 
-        # A. Evaluate Tactical CVERI Exits
+        # Asymmetric 200D Exit / 50D Fast Re-Entry Gate
+        if bull_regime:
+            if not np.isnan(s200) and c < s200 * (1.0 - config.sma_buffer_pct):
+                bull_regime = False
+        else:
+            if not np.isnan(s50) and c > s50 * (1.0 + config.sma_buffer_pct):
+                bull_regime = True
+
+        # Active CVERI Exit Management
         if tac_active:
             tac_days_held += 1
-            if tac_is_bear and (lo <= tac_stop_px):
+            if tac_is_bear and not np.isnan(tac_stop_px) and lo <= tac_stop_px:
                 stop_triggered = True
                 tac_active = False
                 tac_stop_px = np.nan
                 bridge_rem = 0
                 exit_note = "Bear ATR Catastrophe Stop-Loss hit"
-            elif (tac_days_held >= 1) and (z >= config.mean_reversion_z):
+            elif tac_days_held >= 1 and z >= config.profit_target_z:
                 tac_active = False
                 tac_stop_px = np.nan
-                bridge_rem = config.bridge_duration_days if vx <= config.max_vix_ceiling else 0
+                bridge_rem = config.post_cveri_bridge_days if vx <= config.max_vix_circuit_breaker else 0
                 exit_note = "Mean-reversion target reached (Z-Score >= 0)"
             elif tac_days_held >= config.max_rebound_hold_days:
                 tac_active = False
                 tac_stop_px = np.nan
-                bridge_rem = config.bridge_duration_days if vx <= config.max_vix_ceiling else 0
-                exit_note = f"{config.max_rebound_hold_days}-day tactical rebound hold completed"
+                bridge_rem = config.post_cveri_bridge_days if vx <= config.max_vix_circuit_breaker else 0
+                exit_note = f"{config.max_rebound_hold_days}-day maximum rebound hold completed"
 
-        # B. Evaluate Tactical CVERI Entries
-        if (not tac_active) and (not stop_triggered) and sig_arr[i]:
+        # New CVERI Capitulation Trigger
+        if not tac_active and not stop_triggered and c_sig == 1:
             tac_active = True
             tac_days_held = 0
             tac_is_bear = not bull_regime
-            tac_stop_px = c - (config.atr_stop_mult * atr)
+            tac_stop_px = c - config.bear_atr_stop_mult * atr_v if not np.isnan(atr_v) else np.nan
             bridge_rem = 0
             new_rebound = True
 
-        # C. Resolve Active Regime & Target Portfolio Exposure
+        # Determine Active Regime, Target Weight & Protective Stop Level
+        active_stop = np.nan
         if stop_triggered:
             active_regime = "OFF-TREND CASH (STOP)"
             target_weight = 0.0
@@ -277,521 +310,415 @@ def compute_signal(config: DailyCheckConfig, prices: pd.DataFrame) -> pd.DataFra
             if bull_regime:
                 active_regime = "TREND + CVERI BOOST"
                 target_weight = min(config.max_leverage, max(v_wt, config.bull_cveri_floor_weight))
+                if not np.isnan(s200):
+                    active_stop = s200 * (1.0 - config.sma_buffer_pct)
             else:
                 active_regime = "BEAR + CVERI REBOUND"
                 target_weight = min(config.max_leverage, config.bear_cveri_rebound_weight)
+                active_stop = tac_stop_px
         elif bull_regime:
             bridge_rem = 0
             active_regime = "VOL-TARGETED TREND"
-            if (prev_regime == "VOL-TARGETED TREND") and (abs(v_wt - prev_weight) < config.rebalance_deadband):
+            if prev_regime == "VOL-TARGETED TREND" and abs(v_wt - prev_weight) < config.rebalance_deadband:
                 target_weight = prev_weight
             else:
                 target_weight = v_wt
-        elif (bridge_rem > 0) and (vx <= config.max_vix_ceiling):
+            if not np.isnan(s200):
+                active_stop = s200 * (1.0 - config.sma_buffer_pct)
+        elif bridge_rem > 0 and vx <= config.max_vix_circuit_breaker:
             active_regime = "POST-CVERI BRIDGE"
-            target_weight = min(config.max_leverage, config.bridge_weight)
+            target_weight = min(config.max_leverage, config.post_cveri_bridge_weight)
+            if not np.isnan(atr_v):
+                active_stop = c - config.bear_atr_stop_mult * atr_v
             bridge_rem -= 1
         else:
             bridge_rem = 0
             active_regime = "OFF-TREND CASH"
             target_weight = 0.0
 
-        # Active protective stop-loss level:
-        # - During BEAR + CVERI REBOUND: resting 2.5 * ATR(14) catastrophe stop price
-        # - During VOL-TARGETED TREND: structural bear-exit threshold (200D SMA * (1 - 0.5%))
-        # - During POST-CVERI BRIDGE: 2.5 * ATR(14) trailing protective stop floor
-        if tac_active and tac_is_bear and not np.isnan(tac_stop_px):
-            active_stop_px = float(tac_stop_px)
-        elif active_regime == "VOL-TARGETED TREND" and not np.isnan(s200):
-            active_stop_px = float(s200 * (1.0 - config.sma_buffer_pct))
-        elif active_regime == "POST-CVERI BRIDGE" and not np.isnan(atr):
-            active_stop_px = float(c - (config.atr_stop_mult * atr))
-        else:
-            active_stop_px = np.nan
-
-        # Build human-readable reason for today's state
+        # Human-readable diagnostic explanation
         if new_rebound:
+            stop_txt = f" | Catastrophe Stop: ${active_stop:.2f}" if not np.isnan(active_stop) else ""
             reason = (
-                f"CVERI capitulation triggered (Score {cveri_score.iloc[i]:.1f}, "
-                f"{streak_arr[i]} down days, VIX {vx:.1f})"
+                f"CVERI capitulation triggered (Score {c_score:.1f}, "
+                f"{stk} down days, VIX {vx:.2f}){stop_txt}"
             )
         elif exit_note:
             reason = f"{exit_note} -> transitioning to {active_regime}"
         elif active_regime != prev_regime:
             reason = f"Regime shifted from {prev_regime} to {active_regime}"
-        elif abs(target_weight - prev_weight) >= 1e-6:
-            reason = f"20D Realized Vol shifted to {realized_vol.iloc[i]:.1%}, adjusting target weight"
+        elif abs(target_weight - prev_weight) >= config.rebalance_deadband:
+            rv_pct = rv_v * 100.0 if not np.isnan(rv_v) else 0.0
+            reason = f"20D Realized Vol shifted to {rv_pct:.1f}%, adjusting target weight"
         else:
-            reason = f"Remaining in {active_regime} at {target_weight:.1%} exposure"
+            reason = f"Remaining in {active_regime} at {target_weight * 100.0:.1f}% exposure"
 
-        out_regime[i] = active_regime
-        out_weight[i] = round(float(target_weight), 6)
-        out_stop[i] = active_stop_px
-        out_reason[i] = reason
+        bull_regime_arr[i] = bull_regime
+        active_regime_arr[i] = active_regime
+        target_weight_arr[i] = round(float(target_weight), 4)
+        stop_price_arr[i] = round(float(active_stop), 2) if not np.isnan(active_stop) else np.nan
+        reason_arr[i] = reason
 
-    df["SMA200"] = sma200
-    df["SMA50"] = sma50
-    df["ATR14"] = atr14
-    df["RealizedVol"] = realized_vol
-    df["DownStreak"] = streak_arr
-    df["ZScore"] = z_score
-    df["RSI3"] = rsi3
-    df["CVERIScore"] = cveri_score
-    df["CVERISignal"] = sig_arr
-    df["ActiveRegime"] = out_regime
-    df["TargetWeight"] = out_weight
-    df["CatastropheStop"] = out_stop
-    df["Reason"] = out_reason
-    df["Position"] = df["TargetWeight"].shift(1).fillna(0.0)
+    df["BullRegime"] = bull_regime_arr
+    df["ActiveRegime"] = active_regime_arr
+    df["TargetWeight"] = target_weight_arr
+    df["StopLoss"] = stop_price_arr
+    df["Reason"] = reason_arr
     return df
 
-def _write_default_position_csv(
-    position_file: Path,
-    ticker: str,
-    portfolio_value: float = 10_000.0,
-    current_weight: float = 0.0,
-) -> pd.DataFrame:
-    default_df = pd.DataFrame(
-        [{
-            "Ticker": ticker.upper(),
-            "CurrentWeight": float(current_weight),
-            "PortfolioValue": float(portfolio_value),
-            "EntryPrice": 0.0,
-            "StopLoss": 0.0,
-            "TargetWeight": 0.0,
-            "Action": "HOLD",
-            "TradeValue": 0.0,
-            "TradeShares": 0.0,
-            "Date": datetime.now().strftime("%Y-%m-%d"),
-            "LastUpdated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }]
-    )
-    default_df.to_csv(position_file, index=False)
-    return default_df
-
 def ensure_position_csv(
-    position_file: Path,
+    position_path: str,
     ticker: str,
-    portfolio_value: float = 10_000.0,
-    current_weight: float = 0.0,
-) -> None:
-    if position_file is None:
-        return
-
+    portfolio_value: float | None = None,
+    current_weight: float | None = None,
+) -> Path:
+    position_file = Path(position_path)
     position_file.parent.mkdir(parents=True, exist_ok=True)
-    if not position_file.exists() or position_file.stat().st_size == 0:
-        _write_default_position_csv(position_file, ticker, portfolio_value, current_weight)
-        return
+    init_pv = float(portfolio_value) if portfolio_value is not None else 10000.0
+    init_wt = float(current_weight) if current_weight is not None else 0.0
 
-    try:
-        existing = pd.read_csv(position_file)
-    except (pd.errors.EmptyDataError, pd.errors.ParserError):
-        _write_default_position_csv(position_file, ticker, portfolio_value, current_weight)
-        return
+    needs_init = not position_file.exists() or position_file.stat().st_size == 0
+    if not needs_init:
+        try:
+            existing = pd.read_csv(position_file)
+            if existing.empty:
+                needs_init = True
+        except Exception:
+            needs_init = True
 
-    if existing.empty:
-        _write_default_position_csv(position_file, ticker, portfolio_value, current_weight)
+    if needs_init:
+        template = pd.DataFrame(
+            [
+                {
+                    "Ticker": ticker,
+                    "CurrentWeight": init_wt,
+                    "PortfolioValue": init_pv,
+                    "EntryPrice": np.nan,
+                    "TargetWeight": init_wt,
+                    "Action": "HOLD",
+                    "TradeValue": 0.0,
+                    "TradeShares": 0.0,
+                    "StopLoss": np.nan,
+                    "Date": "",
+                    "LastUpdated": "",
+                }
+            ]
+        )
+        template.to_csv(position_file, index=False)
+    return position_file
 
-def load_current_weight_from_csv(
-    position_file: Path | None,
+def load_current_weight_from_csv(position_path: str, ticker: str, max_leverage: float) -> tuple[float, float, float | None]:
+    position_file = Path(position_path)
+    if not position_file.exists():
+        raise FileNotFoundError(f"Position CSV not found: {position_file}")
+
+    df_pos = pd.read_csv(position_file)
+    if df_pos.empty:
+        raise ValueError(f"Position CSV is empty: {position_file}")
+
+    if "Ticker" in df_pos.columns:
+        matched = df_pos[df_pos["Ticker"].astype(str).str.upper() == ticker.upper()]
+        row = matched.iloc[-1] if not matched.empty else df_pos.iloc[-1]
+    else:
+        row = df_pos.iloc[-1]
+
+    if "CurrentWeight" not in df_pos.columns:
+        raise ValueError(f"'CurrentWeight' column missing in {position_file}")
+
+    current_weight = float(row["CurrentWeight"])
+    if not (0.0 <= current_weight <= max_leverage):
+        raise ValueError(
+            f"CurrentWeight in {position_file} must be in [0, {max_leverage}], got {current_weight}"
+        )
+
+    portfolio_value = float(row["PortfolioValue"]) if "PortfolioValue" in df_pos.columns and pd.notna(row["PortfolioValue"]) else 10000.0
+    if portfolio_value <= 0:
+        raise ValueError(f"PortfolioValue in {position_file} must be > 0, got {portfolio_value}")
+
+    entry_price = float(row["EntryPrice"]) if "EntryPrice" in df_pos.columns and pd.notna(row["EntryPrice"]) else None
+    return current_weight, portfolio_value, entry_price
+
+def update_position_csv(
+    position_path: str,
+    decision: dict[str, Any],
+) -> None:
+    position_file = Path(position_path)
+    df_pos = pd.read_csv(position_file)
+
+    ticker = str(decision["Ticker"])
+    new_weight = float(decision["TargetWeight"]) if decision["Action"] in {"BUY", "SELL"} else float(decision["CurrentWeight"])
+    new_entry_price = decision["EntryPrice"] if pd.notna(decision["EntryPrice"]) else np.nan
+    stop_val = decision["StopLoss"] if pd.notna(decision["StopLoss"]) else np.nan
+
+    if "Ticker" in df_pos.columns:
+        mask = df_pos["Ticker"].astype(str).str.upper() == ticker.upper()
+    else:
+        mask = pd.Series([False] * len(df_pos))
+
+    if mask.any():
+        idx = df_pos[mask].index[-1]
+        df_pos.loc[idx, "CurrentWeight"] = new_weight
+        df_pos.loc[idx, "PortfolioValue"] = float(decision["PortfolioValue"])
+        if "EntryPrice" in df_pos.columns:
+            df_pos.loc[idx, "EntryPrice"] = new_entry_price
+        if "TargetWeight" in df_pos.columns:
+            df_pos.loc[idx, "TargetWeight"] = float(decision["TargetWeight"])
+        if "Action" in df_pos.columns:
+            df_pos.loc[idx, "Action"] = str(decision["Action"])
+        if "TradeValue" in df_pos.columns:
+            df_pos.loc[idx, "TradeValue"] = float(decision["TradeValue"])
+        if "TradeShares" in df_pos.columns:
+            df_pos.loc[idx, "TradeShares"] = float(decision["TradeShares"])
+        if "StopLoss" in df_pos.columns:
+            df_pos.loc[idx, "StopLoss"] = stop_val
+        if "Date" in df_pos.columns:
+            df_pos.loc[idx, "Date"] = str(decision["Date"])
+        if "LastUpdated" in df_pos.columns:
+            df_pos.loc[idx, "LastUpdated"] = str(decision["LastUpdated"])
+    else:
+        new_row = {
+            "Ticker": ticker,
+            "CurrentWeight": new_weight,
+            "PortfolioValue": float(decision["PortfolioValue"]),
+            "EntryPrice": new_entry_price,
+            "TargetWeight": float(decision["TargetWeight"]),
+            "Action": str(decision["Action"]),
+            "TradeValue": float(decision["TradeValue"]),
+            "TradeShares": float(decision["TradeShares"]),
+            "StopLoss": stop_val,
+            "Date": str(decision["Date"]),
+            "LastUpdated": str(decision["LastUpdated"]),
+        }
+        df_pos = pd.concat([df_pos, pd.DataFrame([new_row])], ignore_index=True)
+
+    df_pos.to_csv(position_file, index=False)
+
+def action_for_today(
+    latest: pd.Series,
+    latest_date: pd.Timestamp,
     ticker: str,
+    current_weight: float,
     portfolio_value: float,
-    last_price: float,
-    fallback_weight: float = 0.0,
-) -> tuple[float, float, float]:
-    if position_file is None:
-        return fallback_weight, portfolio_value, 0.0
-
-    ensure_position_csv(position_file, ticker, portfolio_value, fallback_weight)
-
-    try:
-        df = pd.read_csv(position_file)
-    except pd.errors.EmptyDataError:
-        df = _write_default_position_csv(position_file, ticker, portfolio_value, fallback_weight)
-
-    if df.empty:
-        df = _write_default_position_csv(position_file, ticker, portfolio_value, fallback_weight)
-
-    normalized = df.rename(columns={c: str(c).strip() for c in df.columns})
-    normalized.columns = [str(c).strip() for c in normalized.columns]
-
-    stored_portfolio_value = portfolio_value
-    for value_name in ["PortfolioValue", "AccountValue", "Portfolio", "TotalValue", "NetLiquidationValue"]:
-        if value_name in normalized.columns:
-            vals = pd.to_numeric(normalized[value_name], errors="coerce")
-            if vals.notna().any() and float(vals.dropna().iloc[-1]) > 0:
-                stored_portfolio_value = float(vals.dropna().iloc[-1])
-                break
-
-    stored_entry_price = 0.0
-    for price_name in ["EntryPrice", "AvgEntryPrice", "CostBasis", "PositionEntryPrice"]:
-        if price_name in normalized.columns:
-            vals = pd.to_numeric(normalized[price_name], errors="coerce")
-            if vals.notna().any():
-                stored_entry_price = float(vals.dropna().iloc[-1])
-                break
-
-    for col in ["Ticker", "Symbol", "Asset", "Instrument"]:
-        if col in normalized.columns:
-            mask = normalized[col].astype(str).str.lower().eq(ticker.lower())
-            if mask.any():
-                row = normalized.loc[mask].iloc[0]
-                for weight_name in ["CurrentWeight", "Weight", "PositionWeight", "TargetWeight"]:
-                    if weight_name in row.index and pd.notna(row[weight_name]):
-                        return float(row[weight_name]), stored_portfolio_value, stored_entry_price
-                for shares_name in ["Shares", "Qty", "Quantity", "PositionShares"]:
-                    if shares_name in row.index and pd.notna(row[shares_name]):
-                        shares = float(row[shares_name])
-                        return shares * last_price / max(stored_portfolio_value, 1e-9), stored_portfolio_value, stored_entry_price
-                for value_name in ["PositionValue", "Value", "Exposure"]:
-                    if value_name in row.index and pd.notna(row[value_name]):
-                        value = float(row[value_name])
-                        return value / max(stored_portfolio_value, 1e-9), stored_portfolio_value, stored_entry_price
-
-    for weight_name in ["CurrentWeight", "Weight", "PositionWeight", "TargetWeight"]:
-        if weight_name in normalized.columns:
-            vals = pd.to_numeric(normalized[weight_name], errors="coerce")
-            if vals.notna().any():
-                return float(vals.dropna().iloc[-1]), stored_portfolio_value, stored_entry_price
-
-    numeric = pd.to_numeric(normalized.iloc[:, 0], errors="coerce")
-    if numeric.notna().any():
-        return float(numeric.dropna().iloc[-1]), stored_portfolio_value, stored_entry_price
-
-    return fallback_weight, stored_portfolio_value, stored_entry_price
-
-def action_for_today(config: DailyCheckConfig, signal_df: pd.DataFrame, last_price: float) -> dict[str, float | str]:
-    latest = signal_df.iloc[-1]
+    stored_entry_price: float | None,
+    config: DailyCheckConfig,
+) -> dict[str, Any]:
     target_weight = float(latest["TargetWeight"])
-    current_weight = float(config.current_weight)
-    delta_weight = target_weight - current_weight
+    close_price = float(latest["Close"])
     active_regime = str(latest["ActiveRegime"])
     cveri_score = float(latest["CVERIScore"])
     vix_val = float(latest["VIX"])
-    realized_vol = float(latest["RealizedVol"]) if pd.notna(latest["RealizedVol"]) else 0.0
-    stop_price = round(float(latest["CatastropheStop"]), 2) if (target_weight > 0.0 and pd.notna(latest["CatastropheStop"])) else 0.0
-    stop_distance_pct = round(((stop_price / last_price) - 1.0) * 100.0, 2) if (stop_price > 0.0 and last_price > 0.0) else 0.0
     reason_txt = str(latest["Reason"])
+    stop_loss = float(latest["StopLoss"]) if pd.notna(latest["StopLoss"]) else np.nan
 
-    stop_summary = (
-        f"${stop_price:.2f} ({stop_distance_pct:+.2f}%)"
-        if stop_price > 0.0
-        else "None (100% Cash)"
-    )
+    delta = target_weight - current_weight
 
-    # Avoid tiny micro-trades if actual live CurrentWeight is already within deadband of TargetWeight
-    # (except when moving to 0% cash or initiating from 0%)
-    is_meaningful_change = (
-        (target_weight <= 0.0 and current_weight > 1e-6)
-        or (current_weight <= 1e-6 and target_weight > 0.0)
-        or (abs(delta_weight) >= config.rebalance_deadband - 1e-9)
-    )
-
-    if not is_meaningful_change or abs(delta_weight) < 1e-6:
-        action = "HOLD"
-        trade_value = 0.0
-        shares = 0.0
-        ext_limit = last_price
-        entry_price = float(config.entry_price) if config.entry_price > 0 else (last_price if target_weight > 0 else 0.0)
-        instruction = (
-            f"HOLD {target_weight:.1%} ({active_regime}); no order needed today. "
-            f"Stop Loss: {stop_summary}"
-        )
-    elif delta_weight > 0:
-        action = "BUY"
-        trade_value = delta_weight * config.portfolio_value
-        shares = trade_value / last_price
-        ext_limit = last_price * (1.0 + config.limit_buffer_pct)
-        entry_price = last_price
-        instruction = (
-            f"BUY {shares:,.2f} shares (${trade_value:,.2f}) via EXT Limit <= ${ext_limit:.2f} "
-            f"to reach {target_weight:.1%} exposure | Stop Loss: {stop_summary}"
-        )
-    else:
+    # Trigger trade if moving to 0% cash, entering from 0%, or crossing the 5% rebalance deadband
+    if target_weight <= 0.0 and current_weight > 0.0:
         action = "SELL"
-        trade_value = abs(delta_weight) * config.portfolio_value
-        shares = trade_value / last_price
-        ext_limit = last_price * (1.0 - config.limit_buffer_pct)
-        entry_price = 0.0 if target_weight <= 0.0 else (float(config.entry_price) if config.entry_price > 0 else last_price)
+    elif target_weight > 0.0 and current_weight <= 0.0:
+        action = "BUY"
+    elif delta >= config.rebalance_deadband - 1e-9:
+        action = "BUY"
+    elif delta <= -(config.rebalance_deadband - 1e-9):
+        action = "SELL"
+    else:
+        action = "HOLD"
+
+    if action == "HOLD":
+        effective_target = current_weight
+        delta = 0.0
+    else:
+        effective_target = target_weight
+
+    trade_value = abs(delta) * portfolio_value
+    trade_shares = trade_value / close_price if close_price > 0 else 0.0
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if effective_target <= 0.0:
+        entry_price = np.nan
+        stop_loss = np.nan
+    elif current_weight <= 0.0 and action == "BUY":
+        entry_price = close_price
+    elif stored_entry_price is not None:
+        entry_price = stored_entry_price
+    else:
+        entry_price = close_price
+
+    # Extended-Hours Limit Order Threshold (16:05 ET)
+    if action == "BUY":
+        ext_limit_price = round(close_price * (1.0 + config.limit_buffer_pct), 2)
         instruction = (
-            f"SELL {shares:,.2f} shares (${trade_value:,.2f}) via EXT Limit >= ${ext_limit:.2f} "
-            f"to reduce exposure to {target_weight:.1%} | Stop Loss: {stop_summary}"
+            f"BUY {trade_shares:.2f} shs (${trade_value:,.2f}) via EXT Limit <= ${ext_limit_price:.2f} "
+            f"-> {effective_target * 100.0:.1f}% exposure"
         )
+    elif action == "SELL":
+        ext_limit_price = round(close_price * (1.0 - config.limit_buffer_pct), 2)
+        if effective_target <= 0.0:
+            instruction = f"SELL ALL {trade_shares:.2f} shs (${trade_value:,.2f}) via EXT Limit >= ${ext_limit_price:.2f} -> 100% Cash"
+        else:
+            instruction = (
+                f"TRIM {trade_shares:.2f} shs (${trade_value:,.2f}) via EXT Limit >= ${ext_limit_price:.2f} "
+                f"-> {effective_target * 100.0:.1f}% exposure"
+            )
+    else:
+        ext_limit_price = round(close_price, 2)
+        instruction = f"HOLD existing {effective_target * 100.0:.1f}% exposure (No order needed)"
+
+    # Format Stop-Loss Summary for Telegram & Logs
+    if pd.notna(stop_loss) and effective_target > 0.0 and close_price > 0:
+        stop_loss_pct = ((stop_loss - close_price) / close_price) * 100.0
+        stop_summary = f"${stop_loss:.2f} ({stop_loss_pct:+.2f}%)"
+        if action in {"BUY", "SELL"}:
+            instruction += f" | Stop Loss: {stop_summary}"
+    else:
+        stop_loss_pct = np.nan
+        stop_summary = "None (100% Cash)" if effective_target <= 0.0 else "None"
 
     return {
-        "Date": str(signal_df.index[-1].date()),
-        "Ticker": config.ticker.upper(),
-        "Close": last_price,
-        "CurrentWeight": current_weight,
-        "PortfolioValue": float(config.portfolio_value),
-        "EntryPrice": float(entry_price),
-        "StopLoss": stop_price,
-        "StopLossPct": stop_distance_pct,
+        "Date": latest_date.strftime("%Y-%m-%d"),
+        "Ticker": ticker,
+        "Close": round(close_price, 4),
+        "ExtLimitPrice": ext_limit_price,
+        "StopLoss": round(stop_loss, 2) if pd.notna(stop_loss) else np.nan,
+        "StopLossPct": round(stop_loss_pct, 2) if pd.notna(stop_loss_pct) else np.nan,
         "StopLossSummary": stop_summary,
-        "TargetWeight": target_weight,
-        "Action": action,
-        "DeltaWeight": delta_weight,
-        "TradeValue": trade_value,
-        "TradeShares": shares,
-        "Regime": active_regime,
-        "CVERIScore": round(cveri_score, 1),
+        "EntryPrice": round(entry_price, 4) if pd.notna(entry_price) else np.nan,
+        "SMA_200": round(float(latest["SMA_200"]), 4) if pd.notna(latest["SMA_200"]) else np.nan,
+        "SMA_50": round(float(latest["SMA_50"]), 4) if pd.notna(latest["SMA_50"]) else np.nan,
+        "RealizedVol": round(float(latest["RealizedVol"]), 6) if pd.notna(latest["RealizedVol"]) else np.nan,
         "VIX": round(vix_val, 2),
-        "RealizedVol20D": round(realized_vol, 4),
-        "ExtLimitPrice": round(ext_limit, 2),
-        "CatastropheStop": stop_price,
+        "CVERIScore": round(cveri_score, 2),
+        "DownStreak": int(latest["DownStreak"]),
+        "BullRegime": int(bool(latest["BullRegime"])),
+        "Regime": active_regime,
+        "CurrentWeight": round(current_weight, 4),
+        "TargetWeight": round(effective_target, 4),
+        "DeltaWeight": round(delta, 4),
+        "PortfolioValue": round(portfolio_value, 2),
+        "TradeValue": round(trade_value, 2),
+        "TradeShares": round(trade_shares, 4),
+        "Action": action,
         "Instruction": instruction,
         "Reason": reason_txt,
+        "LastUpdated": now_utc,
     }
 
-def should_send_telegram_notification(decision: dict[str, float | str]) -> bool:
-    action = str(decision.get("Action", "HOLD")).upper()
-    return action in {"BUY", "SELL"}
+def append_daily_signal(decision: dict[str, Any], output_dir: str) -> Path:
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    signal_file = out_dir / "daily_signal.csv"
 
-def update_position_csv(position_file: Path, ticker: str, decision: dict[str, float | str]) -> None:
-    position_file.parent.mkdir(parents=True, exist_ok=True)
-
-    if position_file.exists() and position_file.stat().st_size > 0:
+    row_df = pd.DataFrame([decision])
+    if signal_file.exists() and signal_file.stat().st_size > 0:
         try:
-            df = pd.read_csv(position_file)
-        except (pd.errors.EmptyDataError, pd.errors.ParserError):
-            df = pd.DataFrame()
+            existing = pd.read_csv(signal_file)
+            if not existing.empty and "Date" in existing.columns and "Ticker" in existing.columns:
+                existing = existing[
+                    ~(
+                        (existing["Date"].astype(str) == str(decision["Date"]))
+                        & (existing["Ticker"].astype(str).str.upper() == str(decision["Ticker"]).upper())
+                    )
+                ]
+            combined = pd.concat([existing, row_df], ignore_index=True)
+        except Exception:
+            combined = row_df
     else:
-        df = pd.DataFrame()
+        combined = row_df
 
-    required_columns = [
-        "Ticker",
-        "CurrentWeight",
-        "PortfolioValue",
-        "EntryPrice",
-        "StopLoss",
-        "TargetWeight",
-        "Action",
-        "TradeValue",
-        "TradeShares",
-        "Date",
-        "LastUpdated",
-    ]
-    if df.empty:
-        df = pd.DataFrame(columns=required_columns)
+    combined.to_csv(signal_file, index=False)
+    return signal_file
 
-    normalized = df.rename(columns={c: str(c).strip() for c in df.columns})
-    normalized.columns = [str(c).strip() for c in normalized.columns]
+def append_monthly_log(decision: dict[str, Any], log_dir: str) -> Path:
+    base_dir = Path(log_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    month_tag = str(decision["Date"])[:7] if decision.get("Date") else datetime.now(timezone.utc).strftime("%Y-%m")
+    log_file = base_dir / f"daily_check_{month_tag}.log"
 
-    # Preserve any extra custom columns the user may have in positions.csv
-    all_columns = list(normalized.columns)
-    for col in required_columns:
-        if col not in all_columns:
-            normalized[col] = np.nan
-            all_columns.append(col)
-
-    numeric_cols = [
-        "CurrentWeight",
-        "PortfolioValue",
-        "EntryPrice",
-        "StopLoss",
-        "TargetWeight",
-        "TradeValue",
-        "TradeShares",
-    ]
-    for col in numeric_cols:
-        normalized[col] = pd.to_numeric(normalized[col], errors="coerce").astype(float)
-
-    for col in ["Action", "Date", "LastUpdated"]:
-        normalized[col] = normalized[col].astype(object)
-
-    # Keep CurrentWeight synced to TargetWeight when BUY/SELL executed; otherwise preserve CurrentWeight
-    new_current_weight = (
-        float(decision["TargetWeight"])
-        if str(decision["Action"]).upper() in {"BUY", "SELL"}
-        else float(decision["CurrentWeight"])
+    line = (
+        f"[{decision['LastUpdated']}] Date={decision['Date']} Ticker={decision['Ticker']} "
+        f"Regime=\"{decision['Regime']}\" Action={decision['Action']} "
+        f"CurrentWeight={decision['CurrentWeight']:.4f} TargetWeight={decision['TargetWeight']:.4f} "
+        f"Delta={decision['DeltaWeight']:+.4f} Close={decision['Close']:.4f} "
+        f"ExtLimit={decision['ExtLimitPrice']:.2f} StopLoss=\"{decision['StopLossSummary']}\" "
+        f"CVERI={decision['CVERIScore']:.1f} VIX={decision['VIX']:.2f} "
+        f"TradeValue={decision['TradeValue']:.2f} TradeShares={decision['TradeShares']:.4f}\n"
     )
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(line)
+    return log_file
 
-    row_mask = normalized["Ticker"].astype(str).str.upper().eq(ticker.upper())
-    row = {
-        "Ticker": ticker.upper(),
-        "CurrentWeight": new_current_weight,
-        "PortfolioValue": float(decision["PortfolioValue"]),
-        "EntryPrice": float(decision["EntryPrice"]),
-        "StopLoss": float(decision["StopLoss"]),
-        "TargetWeight": float(decision["TargetWeight"]),
-        "Action": decision["Action"],
-        "TradeValue": float(decision["TradeValue"]),
-        "TradeShares": float(decision["TradeShares"]),
-        "Date": decision["Date"],
-        "LastUpdated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
+def should_send_telegram_notification(decision: dict[str, Any]) -> bool:
+    # Always send daily notification: full details on BUY/SELL, short heartbeat on HOLD (handled in tg.py)
+    return True
 
-    if row_mask.any():
-        for key, value in row.items():
-            if key in numeric_cols:
-                normalized.loc[row_mask, key] = float(value)
-            else:
-                normalized.loc[row_mask, key] = value
-    else:
-        normalized = pd.concat([normalized, pd.DataFrame([row])], ignore_index=True)
-
-    normalized = normalized[all_columns]
-    normalized.to_csv(position_file, index=False)
-
-def append_daily_signal(
-    output_path: Path,
-    config: DailyCheckConfig,
-    decision: dict[str, float | str],
-    last_close: float,
-    current_weight: float,
-) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    row = {
-        "Date": decision["Date"],
-        "Ticker": config.ticker.upper(),
-        "Close": float(last_close),
-        "CurrentWeight": float(current_weight),
-        "TargetWeight": float(decision["TargetWeight"]),
-        "Action": decision["Action"],
-        "PortfolioValue": float(config.portfolio_value),
-        "EntryPrice": float(decision["EntryPrice"]),
-        "StopLoss": float(decision["StopLoss"]),
-        "StopLossPct": float(decision["StopLossPct"]),
-        "TradeValue": float(decision["TradeValue"]),
-        "TradeShares": float(decision["TradeShares"]),
-        "Regime": decision["Regime"],
-        "CVERIScore": decision["CVERIScore"],
-        "VIX": decision["VIX"],
-        "ExtLimitPrice": decision["ExtLimitPrice"],
-        "CatastropheStop": decision["CatastropheStop"],
-        "Reason": decision["Reason"],
-        "LastUpdated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-
-    if output_path.exists() and output_path.stat().st_size > 0:
-        try:
-            existing = pd.read_csv(output_path)
-            append_df = pd.DataFrame([row])
-            combined = pd.concat([existing, append_df], ignore_index=True)
-            combined.to_csv(output_path, index=False)
-            return
-        except (pd.errors.EmptyDataError, pd.errors.ParserError):
-            pass
-
-    pd.DataFrame([row]).to_csv(output_path, index=False)
-
-def parse_args() -> DailyCheckConfig:
-    parser = argparse.ArgumentParser(
-        description="Daily 16:05 ET post-close signal check for Unified Dual-Regime + CVERI strategy."
-    )
-    parser.add_argument("--ticker", default="SPY", help="Ticker to monitor, e.g. SPY, QQQ.")
-    parser.add_argument("--vix-ticker", default="^VIX", help="Volatility index ticker, default ^VIX.")
-    parser.add_argument("--start", default="2004-01-01", help="Start date for historical indicator warm-up.")
-    parser.add_argument("--bear-sma-window", type=int, default=200, help="Bear exit SMA window.")
-    parser.add_argument("--bull-sma-window", type=int, default=50, help="Fast bull re-entry SMA window.")
-    parser.add_argument("--vol-window", type=int, default=20, help="Realized volatility lookback window.")
-    parser.add_argument("--target-vol", type=float, default=0.24, help="Annualized volatility target.")
-    parser.add_argument("--max-leverage", type=float, default=1.25, help="Maximum gross exposure.")
-    parser.add_argument("--deadband", type=float, default=0.05, help="Rebalance weight deadband.")
-    parser.add_argument("--cveri-threshold", type=float, default=70.0, help="CVERI entry threshold (0-100).")
-    parser.add_argument("--current-weight", type=float, default=0.0, help="Fallback weight if no position CSV.")
-    parser.add_argument("--portfolio-value", type=float, default=10_000.0, help="Portfolio value for trade sizing.")
-    parser.add_argument("--outdir", type=Path, default=MAIN_DIR / "outputs", help="Directory for output CSV files.")
-    parser.add_argument("--logdir", type=Path, default=MAIN_DIR / "log", help="Directory for monthly log files.")
-    parser.add_argument("--position-file", type=Path, default=MAIN_DIR / "positions.csv", help="Path to positions.csv.")
-    args = parser.parse_args()
-
-    return DailyCheckConfig(
-        ticker=args.ticker.upper(),
+def main() -> None:
+    args = parse_args()
+    config = DailyCheckConfig(
+        ticker=args.ticker,
         vix_ticker=args.vix_ticker,
-        start=args.start,
-        bear_sma_window=args.bear_sma_window,
-        bull_sma_window=args.bull_sma_window,
+        bear_exit_sma_window=args.bear_sma_window,
+        bull_reentry_sma_window=args.bull_sma_window,
         vol_window=args.vol_window,
         target_vol=args.target_vol,
         max_leverage=args.max_leverage,
-        rebalance_deadband=args.deadband,
-        cveri_threshold=args.cveri_threshold,
-        current_weight=args.current_weight,
+        cveri_entry_threshold=args.cveri_threshold,
+        default_portfolio_value=args.portfolio_value if args.portfolio_value is not None else 10000.0,
+        position_csv=args.position_csv,
+        output_dir=args.output_dir,
+    )
+
+    ensure_position_csv(
+        position_path=config.position_csv,
+        ticker=config.ticker,
         portfolio_value=args.portfolio_value,
-        outdir=args.outdir,
-        logdir=args.logdir,
-        position_file=args.position_file,
+        current_weight=args.current_weight,
+    )
+    csv_weight, csv_portfolio_value, stored_entry_price = load_current_weight_from_csv(
+        position_path=config.position_csv,
+        ticker=config.ticker,
+        max_leverage=config.max_leverage,
     )
 
-def main() -> None:
-    config = parse_args()
-    log_path = monthly_log_path(config.logdir)
+    current_weight = args.current_weight if args.current_weight is not None else csv_weight
+    portfolio_value = args.portfolio_value if args.portfolio_value is not None else csv_portfolio_value
+    if not (0.0 <= current_weight <= config.max_leverage):
+        raise ValueError(f"current_weight must be in [0, {config.max_leverage}], got {current_weight}")
+    if portfolio_value <= 0:
+        raise ValueError(f"portfolio_value must be > 0, got {portfolio_value}")
 
-    if config.position_file is not None:
-        ensure_position_csv(config.position_file, config.ticker, config.portfolio_value, config.current_weight)
-
-    prices = download_prices_and_vix(config)
-    signal_df = compute_signal(config, prices)
-    last_close = float(signal_df["Close"].iloc[-1])
-
-    current_weight, stored_portfolio_value, stored_entry_price = load_current_weight_from_csv(
-        config.position_file, config.ticker, config.portfolio_value, last_close, config.current_weight
-    )
-    effective_portfolio_value = stored_portfolio_value if stored_portfolio_value > 0 else config.portfolio_value
-
-    config = DailyCheckConfig(
+    market_df = fetch_market_data(
         ticker=config.ticker,
         vix_ticker=config.vix_ticker,
-        start=config.start,
-        bear_sma_window=config.bear_sma_window,
-        bull_sma_window=config.bull_sma_window,
-        sma_buffer_pct=config.sma_buffer_pct,
-        vol_window=config.vol_window,
-        target_vol=config.target_vol,
-        max_leverage=config.max_leverage,
-        rebalance_deadband=config.rebalance_deadband,
-        cveri_threshold=config.cveri_threshold,
+        start=config.lookback_start,
+    )
+    enriched = compute_signal(market_df, config)
+    latest = enriched.iloc[-1]
+    latest_date = enriched.index[-1]
+
+    decision = action_for_today(
+        latest=latest,
+        latest_date=latest_date,
+        ticker=config.ticker,
         current_weight=current_weight,
-        portfolio_value=effective_portfolio_value,
-        entry_price=stored_entry_price,
-        outdir=config.outdir,
-        logdir=config.logdir,
-        position_file=config.position_file,
+        portfolio_value=portfolio_value,
+        stored_entry_price=stored_entry_price,
+        config=config,
     )
+    update_position_csv(position_path=config.position_csv, decision=decision)
+    signal_file = append_daily_signal(decision, config.output_dir)
+    log_file = append_monthly_log(decision, args.log_dir)
 
-    decision = action_for_today(config, signal_df, last_close)
-
-    write_log(f"Post-close daily check for {decision['Ticker']} on {decision['Date']}", config.logdir)
-    write_log(f"Active regime:  {decision['Regime']}", config.logdir)
-    write_log(
-        f"Indicators:     CVERI={decision['CVERIScore']} | VIX={decision['VIX']} | "
-        f"20D Vol={float(decision['RealizedVol20D']):.1%}",
-        config.logdir,
-    )
-    write_log(f"Current weight: {decision['CurrentWeight']:.2%}", config.logdir)
-    write_log(f"Target weight:  {decision['TargetWeight']:.2%}", config.logdir)
-    write_log(f"Action:         {decision['Action']}", config.logdir)
-    write_log(f"Close:          ${last_close:.2f} (EXT Limit: ${float(decision['ExtLimitPrice']):.2f})", config.logdir)
-    write_log(f"Stop loss:      {decision['StopLossSummary']}", config.logdir)
-    write_log(f"Trade value:    ${float(decision['TradeValue']):,.2f}", config.logdir)
-    write_log(f"Trade shares:   {float(decision['TradeShares']):,.2f}", config.logdir)
-    write_log(f"Instruction:    {decision['Instruction']}", config.logdir)
-    write_log(f"Reason:         {decision['Reason']}", config.logdir)
-
-    config.outdir.mkdir(parents=True, exist_ok=True)
-    signal_path = config.outdir / "daily_signal.csv"
-    append_daily_signal(signal_path, config, decision, last_close, current_weight)
-    if config.position_file is not None:
-        update_position_csv(config.position_file, config.ticker, decision)
-    write_log(f"Appended daily signal row: {signal_path}", config.logdir)
-    write_log(f"Updated position file: {config.position_file}", config.logdir)
+    print("=== Post-Close Daily Action Check (Unified Dual-Regime + CVERI) ===")
+    for k, v in decision.items():
+        print(f"{k}: {v}")
+    print(f"Updated position file: {Path(config.position_csv).resolve()}")
+    print(f"Saved signal log: {signal_file.resolve()}")
+    print(f"Saved monthly log: {log_file.resolve()}")
 
     if should_send_telegram_notification(decision):
-        try:
-            asyncio.run(tg.send_to_channel(
-                strategy_signal=decision,
-                portfolio_path=str(config.position_file or Path("positions.csv")),
-            ))
-            write_log(f"Telegram notification sent for {decision['Ticker']}", config.logdir)
-        except Exception as exc:
-            write_log(f"Telegram notification failed: {exc}", config.logdir)
+        asyncio.run(tg.send_to_channel(strategy_signal=decision))
     else:
-        write_log(f"No position change for {decision['Ticker']}; skipping Telegram notification.", config.logdir)
-
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write("\n")
+        print(f"No position change for {decision['Ticker']}; skipping Telegram notification.")
 
 if __name__ == "__main__":
     main()
