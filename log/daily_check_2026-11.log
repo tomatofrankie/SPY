@@ -260,3 +260,19 @@
 [2026-11-28 22:51:45] Updated position file: /home/runner/work/SPY/SPY/positions.csv
 [2026-11-28 22:51:45] No position change for SPY; skipping Telegram notification.
 
+[2026-11-29 05:00:49] Post-close daily check for SPY on 2026-11-27
+[2026-11-29 05:00:49] Active regime:  POST-CVERI BRIDGE
+[2026-11-29 05:00:49] Indicators:     CVERI=7.0 | VIX=23.81 | 20D Vol=32.4%
+[2026-11-29 05:00:49] Current weight: 85.00%
+[2026-11-29 05:00:49] Target weight:  85.00%
+[2026-11-29 05:00:49] Action:         HOLD
+[2026-11-29 05:00:49] Close:          $728.32 (EXT Limit: $728.32)
+[2026-11-29 05:00:49] Stop loss:      $689.94 (-5.27%)
+[2026-11-29 05:00:49] Trade value:    $0.00
+[2026-11-29 05:00:49] Trade shares:   0.00
+[2026-11-29 05:00:49] Instruction:    HOLD 85.0% (POST-CVERI BRIDGE); no order needed today. Stop Loss: $689.94 (-5.27%)
+[2026-11-29 05:00:49] Reason:         5-day tactical rebound hold completed -> transitioning to POST-CVERI BRIDGE
+[2026-11-29 05:00:49] Appended daily signal row: /home/runner/work/SPY/SPY/outputs/daily_signal.csv
+[2026-11-29 05:00:49] Updated position file: /home/runner/work/SPY/SPY/positions.csv
+[2026-11-29 05:00:49] No position change for SPY; skipping Telegram notification.
+
