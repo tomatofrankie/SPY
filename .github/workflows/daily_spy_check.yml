@@ -32,8 +32,8 @@ jobs:
 
       - name: 4. Run Daily SPY Check & Telegram Alert
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          API_KEY: ${{ secrets.API_KEY }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
         run: |
           python daily_check.py
 
