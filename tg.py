@@ -18,6 +18,7 @@ except ImportError:
     config = None
 
 API_KEY = os.environ.get("API_KEY") or getattr(config, "API_KEY", None)
+print(API_KEY,type(API_KEY)
 CHANNEL_ID = os.environ.get("CHANNEL_ID") or getattr(config, "CHANNEL_ID", None)
 
 def _portfolio_holdings(portfolio_path="portfolio.csv"):
