@@ -5,7 +5,20 @@ from datetime import datetime
 import os
 import pandas as pd
 import telegram
-import config
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()  # Loads .env locally in VS Code; safely skipped on GitHub Actions
+except ImportError:
+    pass
+
+try:
+    import config
+except ImportError:
+    config = None
+
+API_KEY = os.environ.get("API_KEY") or getattr(config, "API_KEY", None)
+CHANNEL_ID = os.environ.get("CHANNEL_ID") or getattr(config, "CHANNEL_ID", None)
 
 def _portfolio_holdings(portfolio_path="portfolio.csv"):
     holdings = []
