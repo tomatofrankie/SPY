@@ -88,11 +88,11 @@ async def send_to_channel(portfolio_path="portfolio.csv", strategy_signal=None):
     - Full execution & stop-loss details on BUY / SELL days.
     - Short 3-line status summary on HOLD days.
     """
-    bot = telegram.Bot(token=config.API_KEY)
+    bot = telegram.Bot(token=API_KEY)
 
     if strategy_signal is not None:
         message = _strategy_message(strategy_signal, portfolio_path)
-        await bot.send_message(chat_id=config.CHANNEL_ID, text=message)
+        await bot.send_message(chat_id=CHANNEL_ID, text=message)
         print("✅ Strategy notification sent successfully.")
         return "File Sent"
 
