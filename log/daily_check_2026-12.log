@@ -1,1 +1,2 @@
 [2026-12-01 21:29:38 UTC] Date=2026-12-01 Ticker=SPY Regime="POST-CVERI BRIDGE" Action=HOLD CurrentWeight=0.8500 TargetWeight=0.8500 Delta=+0.0000 Close=738.9500 ExtLimit=738.95 StopLoss="$703.32 (-4.82%)" CVERI=0.0 VIX=19.27 TradeValue=0.00 TradeShares=0.0000
+[2026-12-02 21:36:46 UTC] Date=2026-12-02 Ticker=SPY Regime="POST-CVERI BRIDGE" Action=HOLD CurrentWeight=0.8500 TargetWeight=0.8500 Delta=+0.0000 Close=738.8600 ExtLimit=738.86 StopLoss="$704.96 (-4.59%)" CVERI=3.6 VIX=18.38 TradeValue=0.00 TradeShares=0.0000
