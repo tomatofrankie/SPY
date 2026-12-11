@@ -202,7 +202,11 @@ def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.Data
         & (vix <= config.max_vix_circuit_breaker)
     ).astype(int)
 
-    # ATR(14) for Bear Catastrophe Stop-Loss & Bridge Trailing Stop
+    # ATR(14) for the Bear Catastrophe Stop-Loss only.
+    # NOTE: POST-CVERI BRIDGE intentionally has NO price stop (backtested design:
+    # 0.85x weight + 15-day time limit + VIX circuit breaker). Do not display a
+    # daily-recalculated close-2.5*ATR level there: it moves down with price,
+    # is never checked, and a ratcheting version backtested worse (2026-12-11).
     prev_close = close.shift(1)
     tr = pd.concat(
         [
@@ -220,6 +224,8 @@ def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.Data
     active_regime_arr = np.empty(n, dtype=object)
     target_weight_arr = np.zeros(n, dtype=float)
     stop_price_arr = np.full(n, np.nan, dtype=float)
+    bridge_day_arr = np.zeros(n, dtype=int)
+    bridge_rem_arr = np.zeros(n, dtype=int)
     reason_arr = np.empty(n, dtype=object)
 
     bull_regime = True
@@ -328,9 +334,12 @@ def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.Data
         elif bridge_rem > 0 and vx <= config.max_vix_circuit_breaker:
             active_regime = "POST-CVERI BRIDGE"
             target_weight = min(config.max_leverage, config.post_cveri_bridge_weight)
-            if not np.isnan(atr_v):
-                active_stop = c - config.bear_atr_stop_mult * atr_v
+            # No price stop in the bridge by design (see ATR note above).
+            # Risk control is the 0.85x weight and the 15-day time exit.
+            active_stop = np.nan
+            bridge_day_arr[i] = config.post_cveri_bridge_days - bridge_rem + 1
             bridge_rem -= 1
+            bridge_rem_arr[i] = bridge_rem
         else:
             bridge_rem = 0
             active_regime = "OFF-TREND CASH"
@@ -350,6 +359,13 @@ def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.Data
         elif abs(target_weight - prev_weight) >= config.rebalance_deadband:
             rv_pct = rv_v * 100.0 if not np.isnan(rv_v) else 0.0
             reason = f"20D Realized Vol shifted to {rv_pct:.1f}%, adjusting target weight"
+        elif active_regime == "POST-CVERI BRIDGE":
+            reason = (
+                f"Remaining in POST-CVERI BRIDGE at {target_weight * 100.0:.1f}% exposure "
+                f"(bridge day {bridge_day_arr[i]}/{config.post_cveri_bridge_days}, "
+                f"{bridge_rem_arr[i]} days left after today; no price stop by design, "
+                f"time exit at bridge end)"
+            )
         else:
             reason = f"Remaining in {active_regime} at {target_weight * 100.0:.1f}% exposure"
 
@@ -363,6 +379,8 @@ def compute_signal(market_df: pd.DataFrame, config: DailyCheckConfig) -> pd.Data
     df["ActiveRegime"] = active_regime_arr
     df["TargetWeight"] = target_weight_arr
     df["StopLoss"] = stop_price_arr
+    df["BridgeDay"] = bridge_day_arr
+    df["BridgeDaysRemaining"] = bridge_rem_arr
     df["Reason"] = reason_arr
     return df
 
@@ -509,6 +527,12 @@ def action_for_today(
     vix_val = float(latest["VIX"])
     reason_txt = str(latest["Reason"])
     stop_loss = float(latest["StopLoss"]) if pd.notna(latest["StopLoss"]) else np.nan
+    bridge_day = int(latest["BridgeDay"]) if "BridgeDay" in latest and pd.notna(latest["BridgeDay"]) else 0
+    bridge_days_remaining = (
+        int(latest["BridgeDaysRemaining"])
+        if "BridgeDaysRemaining" in latest and pd.notna(latest["BridgeDaysRemaining"])
+        else 0
+    )
 
     delta = target_weight - current_weight
 
@@ -564,12 +588,24 @@ def action_for_today(
         ext_limit_price = round(close_price, 2)
         instruction = f"HOLD existing {effective_target * 100.0:.1f}% exposure (No order needed)"
 
-    # Format Stop-Loss Summary for Telegram & Logs
+    # Format Stop-Loss Summary for Telegram & Logs.
+    # Only BEAR + CVERI REBOUND has a real (fixed, intraday-checked) stop.
+    # Trend regimes show the 200D SMA close-based exit threshold.
+    # POST-CVERI BRIDGE has no price stop by design: say so, with the day count.
     if pd.notna(stop_loss) and effective_target > 0.0 and close_price > 0:
         stop_loss_pct = ((stop_loss - close_price) / close_price) * 100.0
         stop_summary = f"${stop_loss:.2f} ({stop_loss_pct:+.2f}%)"
+        if active_regime in {"VOL-TARGETED TREND", "TREND + CVERI BOOST"}:
+            stop_summary += " (200D SMA close exit)"
         if action in {"BUY", "SELL"}:
             instruction += f" | Stop Loss: {stop_summary}"
+    elif active_regime == "POST-CVERI BRIDGE" and effective_target > 0.0:
+        stop_loss = np.nan
+        stop_loss_pct = np.nan
+        stop_summary = (
+            f"None (bridge day {bridge_day}/{config.post_cveri_bridge_days}, "
+            f"{bridge_days_remaining} days left; no price stop by design)"
+        )
     else:
         stop_loss_pct = np.nan
         stop_summary = "None (100% Cash)" if effective_target <= 0.0 else "None"
@@ -582,6 +618,8 @@ def action_for_today(
         "StopLoss": round(stop_loss, 2) if pd.notna(stop_loss) else np.nan,
         "StopLossPct": round(stop_loss_pct, 2) if pd.notna(stop_loss_pct) else np.nan,
         "StopLossSummary": stop_summary,
+        "BridgeDay": bridge_day if active_regime == "POST-CVERI BRIDGE" else 0,
+        "BridgeDaysRemaining": bridge_days_remaining if active_regime == "POST-CVERI BRIDGE" else 0,
         "EntryPrice": round(entry_price, 4) if pd.notna(entry_price) else np.nan,
         "SMA_200": round(float(latest["SMA_200"]), 4) if pd.notna(latest["SMA_200"]) else np.nan,
         "SMA_50": round(float(latest["SMA_50"]), 4) if pd.notna(latest["SMA_50"]) else np.nan,
