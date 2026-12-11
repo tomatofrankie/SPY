@@ -4,7 +4,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import time
 from typing import Any
@@ -100,11 +101,50 @@ def _extract_ohlcv(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
     df.index = pd.to_datetime(df.index).tz_localize(None)
     return df[~df.index.duplicated(keep="last")].sort_index()
 
+def _expected_latest_trading_day(now_et: datetime) -> pd.Timestamp:
+    """Most recent US trading day whose close should exist by now (ET).
+
+    Weekday after the 16:00 ET close -> today; otherwise the previous
+    weekday. US holidays are not modelled here: callers allow one
+    business day of slack for those.
+    """
+    day = now_et.date()
+    if now_et.weekday() >= 5 or now_et.hour < 16:
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    return pd.Timestamp(day)
+
+
+def _stale_data_reason(eq_df: pd.DataFrame, vix_df: pd.DataFrame, ticker: str, vix_ticker: str) -> str | None:
+    """Return why the downloaded data is stale, or None if it is fresh.
+
+    Guards against Yahoo serving a bar with Close=null (seen 2026-12-11):
+    _extract_ohlcv drops that bar, so the previous day silently becomes
+    "latest" and the script signals on old data. Comparing the equity
+    and VIX latest dates catches that without a holiday calendar, since
+    both series share the same trading days.
+    """
+    eq_latest = eq_df.index.max().normalize()
+    vix_latest = vix_df.index.max().normalize()
+    if eq_latest < vix_latest:
+        return (
+            f"{ticker} latest bar {eq_latest.date()} lags {vix_ticker} "
+            f"latest bar {vix_latest.date()}"
+        )
+    expected = _expected_latest_trading_day(datetime.now(ZoneInfo("America/New_York")))
+    # One business day of slack covers US holidays (expected day has no bar).
+    if np.busday_count(eq_latest.date(), expected.date()) > 1:
+        return f"{ticker} latest bar {eq_latest.date()} is well behind expected {expected.date()}"
+    return None
+
+
 def fetch_market_data(ticker: str, vix_ticker: str, start: str) -> pd.DataFrame:
     eq_df = pd.DataFrame()
     vix_df = pd.DataFrame()
+    stale_reason: str | None = None
 
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         try:
             raw_eq = yf.download(
                 ticker,
@@ -127,16 +167,29 @@ def fetch_market_data(ticker: str, vix_ticker: str, start: str) -> pd.DataFrame:
             vix_df = _extract_ohlcv(raw_vix, vix_ticker)
 
             if not eq_df.empty and not vix_df.empty:
-                break
+                stale_reason = _stale_data_reason(eq_df, vix_df, ticker, vix_ticker)
+                if stale_reason is None:
+                    break
+                print(f"[DATA] Stale download (attempt {attempt}/4): {stale_reason}; retrying...")
         except Exception:
-            if attempt == 3:
+            if attempt == 4:
                 raise
-        time.sleep(attempt)
+        if attempt < 4:
+            # Yahoo usually backfills a null-close bar within minutes;
+            # wait longer between stale-data retries than for plain errors.
+            time.sleep(20 * attempt if stale_reason else attempt)
 
     if eq_df.empty:
         raise ValueError(f"No historical price data downloaded for {ticker}")
     if vix_df.empty:
         raise ValueError(f"No historical volatility data downloaded for {vix_ticker}")
+    if stale_reason is not None:
+        # Fail loudly rather than signal on old data, send a Telegram
+        # HOLD, and overwrite positions.csv with an older date.
+        raise ValueError(
+            f"Stale market data after 4 attempts: {stale_reason}. "
+            "Refusing to generate a signal; re-run once Yahoo backfills the bar."
+        )
 
     merged = eq_df.join(vix_df[["Close"]].rename(columns={"Close": "VIX"}), how="left")
     merged["VIX"] = merged["VIX"].ffill().fillna(18.0)
