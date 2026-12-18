@@ -1,2 +1,2 @@
 Ticker,CurrentWeight,PortfolioValue,EntryPrice,StopLoss,TargetWeight,Action,TradeValue,TradeShares,Date,LastUpdated
-SPY,0.85,10000.0,718.78,,0.85,HOLD,0.0,0.0,2026-12-17,2026-12-17 21:29:33 UTC
+SPY,0.0,10000.0,,,0.0,SELL,8500.0,11.6856,2026-12-18,2026-12-18 21:29:56 UTC
